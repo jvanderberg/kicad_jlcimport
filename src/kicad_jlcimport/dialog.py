@@ -1188,6 +1188,11 @@ class JLCImportDialog(wx.Dialog):
         self._detail_page = 0  # 0=photo, 1=symbol
         self._symbol_request_id = 0
         self._init_ui()
+        # Leave room for the log even when fonts or native controls are tall.
+        min_height = self.GetSizer().ComputeFittingWindowSize(self).height
+        self.SetMinSize((-1, min_height))
+        if self.GetSize().height < min_height:
+            self.SetSize((self.GetSize().width, min_height))
         self.Centre()
         self.Bind(wx.EVT_CLOSE, self._on_close)
 
@@ -1309,6 +1314,8 @@ class JLCImportDialog(wx.Dialog):
 
         # --- Results list ---
         self.results_list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        # Let the list shrink below its native best size before the log collapses.
+        self.results_list.SetMinSize((-1, self.FromDIP(100)))
         self.results_list.InsertColumn(0, "LCSC", width=80)
         self.results_list.InsertColumn(1, "Type", width=55)
         self.results_list.InsertColumn(2, "Price", width=60)
