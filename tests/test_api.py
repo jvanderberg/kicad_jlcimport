@@ -756,6 +756,15 @@ class TestSearchComponents:
             payload = json.loads(req.data.decode())
             assert payload["componentLibraryType"] == "base"
 
+    @pytest.mark.parametrize("requested, sent", [(10, 10), (100, 100), (500, 100)])
+    def test_page_size_capped_at_jlcpcb_max(self, requested, sent):
+        raw = {"data": {"componentPageInfo": {"total": 0, "list": []}}}
+        with _mock_urlopen(json.dumps(raw).encode()) as m:
+            api.search_components("test", page_size=requested)
+            req = m.call_args[0][0]
+            payload = json.loads(req.data.decode())
+            assert payload["pageSize"] == sent
+
 
 # ===================================================================
 # 12. filter_by_min_stock() and filter_by_type()
