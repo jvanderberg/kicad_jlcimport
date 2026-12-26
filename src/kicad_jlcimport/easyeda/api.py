@@ -513,6 +513,8 @@ def fetch_component_data(uuid: str) -> Dict[str, Any]:
 
 
 JLCPCB_SEARCH_API = "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
+# The search API silently returns an empty page for pageSize above 100.
+JLCPCB_MAX_PAGE_SIZE = 100
 
 
 def search_components(
@@ -523,12 +525,13 @@ def search_components(
     Args:
         keyword: Search term
         page: Page number (1-based)
-        page_size: Results per page
+        page_size: Results per page (capped at 100)
         part_type: Filter by "base" or "expand" (None = all)
 
     Returns dict with 'total' and 'results' list. Each result has:
         lcsc, name, model, brand, package, category, stock, type, price, description
     """
+    page_size = min(page_size, JLCPCB_MAX_PAGE_SIZE)
     payload = {
         "keyword": keyword,
         "currentPage": page,

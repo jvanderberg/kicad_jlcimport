@@ -15,6 +15,7 @@ import wx
 from .categories import CATEGORIES
 from .easyeda import api as _api_module
 from .easyeda.api import (
+    JLCPCB_MAX_PAGE_SIZE,
     APIError,
     SSLCertError,
     fetch_component_uuids,
@@ -1785,10 +1786,10 @@ class JLCImportDialog(wx.Dialog):
         """Background thread: fetch search results from API."""
         try:
             try:
-                result = search_fn(keyword, page_size=500)
+                result = search_fn(keyword, page_size=JLCPCB_MAX_PAGE_SIZE)
             except SSLCertError:
                 self._handle_ssl_cert_error()
-                result = search_fn(keyword, page_size=500)
+                result = search_fn(keyword, page_size=JLCPCB_MAX_PAGE_SIZE)
             if not self._closing:
                 wx.CallAfter(self._on_search_complete, result, request_id)
         except APIError as e:
