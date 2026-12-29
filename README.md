@@ -51,6 +51,7 @@ On Windows with KiCad 9, symbol preview can fail if `wx.svg._nanosvg` is missing
 
 ## Recent Updates
 
+- `v1.7.3`: fixes JLCPCB search returning no results, after JLCPCB stopped serving more than 100 results per request; searches now fetch up to 500 results as parallel pages (thanks @felixn).
 - `v1.7.2` uses KiCad path variables for shared global libraries and keeps the import log from covering the search bar on Linux.
 - `v1.7.1`: standalone CLI/GUI binaries now verify TLS against the OS trust store, fixing certificate errors on machines without the build's OpenSSL path; the bundled CA certificates are used only inside KiCad.
 - `v1.7.0`: JLCPCB production export (Gerbers, BOM, CPL) with a placement solver, available from the plugin and CLI; 3D models placed from EasyEDA's outline; safer library writes and name validation.
