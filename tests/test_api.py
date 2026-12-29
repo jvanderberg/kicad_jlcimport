@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -755,6 +756,163 @@ class TestSearchComponents:
             req = m.call_args[0][0]
             payload = json.loads(req.data.decode())
             assert payload["componentLibraryType"] == "base"
+
+    @pytest.mark.parametrize("requested, sent", [(10, 10), (100, 100), (500, 100)])
+    def test_page_size_capped_at_jlcpcb_max(self, requested, sent):
+        raw = {"data": {"componentPageInfo": {"total": 0, "list": []}}}
+        with _mock_urlopen(json.dumps(raw).encode()) as m:
+            api.search_components("test", page_size=requested)
+            req = m.call_args[0][0]
+            payload = json.loads(req.data.decode())
+            assert payload["pageSize"] == sent
+
+
+MISSING = object()
+
+
+class _FakeJlcSearch:
+    """Stands in for the JLCPCB search API: ``total`` numbered parts, served
+    at most 100 a page; a larger pageSize gets an empty page, as on the live API."""
+
+    _NO_OVERRIDE = object()
+
+    def __init__(self, total, fail_page=None, shift_page=None, reported_total=_NO_OVERRIDE, barrier=None):
+        self.total = total
+        self.fail_page = fail_page
+        # Serve this page one part early, as if the ranking moved.
+        self.shift_page = shift_page
+        # What the response's "total" says; the key is left out if MISSING.
+        self.reported_total = total if reported_total is self._NO_OVERRIDE else reported_total
+        # Pages after the first wait here for each other: only parallel fetches pass.
+        self.barrier = barrier
+        self.pages = []
+        self.daemon = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, req, timeout=30):
+        payload = json.loads(req.data.decode())
+        page, size = payload["currentPage"], payload["pageSize"]
+        with self._lock:
+            self.pages.append((page, size))
+            self.daemon[page] = threading.current_thread().daemon
+        if self.barrier is not None and page > 1:
+            self.barrier.wait()
+        if page == self.fail_page:
+            raise APIError("boom")
+        if size > 100:
+            body = {"data": {"componentPageInfo": {"total": 0, "list": []}}}
+        else:
+            start = (page - 1) * size - (1 if page == self.shift_page else 0)
+            codes = range(start, min(start + size, self.total))
+            info = {"list": [{"componentCode": f"C{n + 1}"} for n in codes]}
+            if self.reported_total is not MISSING:
+                info["total"] = self.reported_total
+            body = {"data": {"componentPageInfo": info}}
+        return _FakeResponse(json.dumps(body).encode())
+
+
+class TestSearchComponentsPaging:
+    def _search(self, fake, **kwargs):
+        with mock.patch.object(api, "_urlopen", side_effect=fake):
+            return api.search_components("10k", **kwargs)
+
+    def test_large_page_fetched_as_parallel_pages_of_100(self):
+        # Pages 2-5 each wait for all four to arrive, so a sequential fetch times out.
+        fake = _FakeJlcSearch(total=12428, barrier=threading.Barrier(4, timeout=5))
+        result = self._search(fake, page_size=500)
+        assert result["total"] == 12428
+        assert [r["lcsc"] for r in result["results"]] == [f"C{n}" for n in range(1, 501)]
+        assert sorted(fake.pages) == [(p, 100) for p in range(1, 6)]
+        assert fake.pages[0] == (1, 100)
+
+    def test_extra_pages_run_on_daemon_threads(self):
+        # Non-daemon workers (ThreadPoolExecutor's) would hold up KiCad's exit.
+        fake = _FakeJlcSearch(total=12428)
+        self._search(fake, page_size=300)
+        assert fake.daemon[2] and fake.daemon[3]
+
+    def test_short_first_page_is_the_last(self):
+        fake = _FakeJlcSearch(total=40, reported_total=12428)
+        result = self._search(fake, page_size=500)
+        assert len(result["results"]) == 40
+        assert fake.pages == [(1, 100)]
+
+    @pytest.mark.parametrize("reported", [MISSING, None, "lots"])
+    def test_unusable_total_fetches_every_requested_page(self, reported):
+        fake = _FakeJlcSearch(total=12428, reported_total=reported)
+        result = self._search(fake, page_size=300)
+        assert len(result["results"]) == 300
+        assert result["total"] == 300
+        assert sorted(fake.pages) == [(1, 100), (2, 100), (3, 100)]
+
+    def test_numeric_string_total_is_used(self):
+        fake = _FakeJlcSearch(total=12428, reported_total="150")
+        result = self._search(fake, page_size=500)
+        assert result["total"] == 150
+        assert sorted(fake.pages) == [(1, 100), (2, 100)]
+
+    def test_missing_total_on_a_small_search_counts_the_results(self):
+        fake = _FakeJlcSearch(total=3, reported_total=MISSING)
+        assert self._search(fake, page_size=10)["total"] == 3
+
+    def test_page_below_one_is_the_first_page(self):
+        fake = _FakeJlcSearch(total=12428)
+        result = self._search(fake, page=0, page_size=200)
+        assert result["results"][0]["lcsc"] == "C1"
+        assert sorted(fake.pages) == [(1, 100), (2, 100)]
+
+    @pytest.mark.parametrize("total, pages", [(0, 1), (1, 1), (100, 1), (101, 2), (250, 3)])
+    def test_stops_at_the_last_match(self, total, pages):
+        fake = _FakeJlcSearch(total=total)
+        result = self._search(fake, page_size=500)
+        assert len(result["results"]) == total
+        assert sorted(fake.pages) == [(p, 100) for p in range(1, pages + 1)]
+
+    def test_second_large_page_maps_to_later_api_pages(self):
+        fake = _FakeJlcSearch(total=12428)
+        result = self._search(fake, page=2, page_size=250)
+        assert [r["lcsc"] for r in result["results"]] == [f"C{n}" for n in range(251, 501)]
+        assert sorted(fake.pages) == [(p, 100) for p in (3, 4, 5)]
+
+    def test_part_repeated_across_pages_listed_once(self):
+        fake = _FakeJlcSearch(total=12428, shift_page=2)
+        codes = [r["lcsc"] for r in self._search(fake, page_size=300)["results"]]
+        assert len(codes) == len(set(codes))
+        assert codes[:100] == [f"C{n}" for n in range(1, 101)]
+
+    def test_part_type_sent_on_every_page(self):
+        fake = _FakeJlcSearch(total=300)
+        seen = []
+
+        def spy(req, timeout=30):
+            seen.append(json.loads(req.data.decode()).get("componentLibraryType"))
+            return fake(req, timeout)
+
+        with mock.patch.object(api, "_urlopen", side_effect=spy):
+            api.search_components("10k", page_size=300, part_type="base")
+        assert seen == ["base"] * 3
+
+    def test_failure_on_a_later_page_keeps_the_pages_before_it(self, caplog):
+        fake = _FakeJlcSearch(total=12428, fail_page=3)
+        with caplog.at_level("WARNING", logger=api.__name__):
+            result = self._search(fake, page_size=500)
+        assert [r["lcsc"] for r in result["results"]] == [f"C{n}" for n in range(1, 201)]
+        assert result["total"] == 12428
+        assert "page 3 failed" in caplog.text
+
+    def test_failure_on_the_first_page_raises(self):
+        fake = _FakeJlcSearch(total=12428, fail_page=1)
+        with pytest.raises(APIError, match="boom"):
+            self._search(fake, page_size=500)
+
+    def test_part_with_no_code_is_never_merged(self):
+        def blank_codes(req, timeout=30):
+            page = json.loads(req.data.decode())["currentPage"]
+            items = [{"componentCode": ""}] * 100 if page <= 2 else []
+            return _FakeResponse(json.dumps({"data": {"componentPageInfo": {"total": 200, "list": items}}}).encode())
+
+        with mock.patch.object(api, "_urlopen", side_effect=blank_codes):
+            assert len(api.search_components("x", page_size=300)["results"]) == 200
 
 
 # ===================================================================

@@ -33,6 +33,7 @@ from textual_image.widget import HalfcellImage
 from kicad_jlcimport.categories import CATEGORIES
 from kicad_jlcimport.easyeda import api
 from kicad_jlcimport.easyeda.api import (
+    SEARCH_RESULT_LIMIT,
     APIError,
     SSLCertError,
     fetch_product_image,
@@ -927,10 +928,10 @@ class JLCImportTUI(App):
 
         try:
             try:
-                result = search_components(keyword, page_size=500)
+                result = search_components(keyword, page_size=SEARCH_RESULT_LIMIT)
             except SSLCertError:
                 self._handle_ssl_cert_error()
-                result = search_components(keyword, page_size=500)
+                result = search_components(keyword, page_size=SEARCH_RESULT_LIMIT)
 
             results = result["results"]
 
