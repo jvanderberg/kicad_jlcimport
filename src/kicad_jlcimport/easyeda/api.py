@@ -12,7 +12,8 @@ import subprocess
 import sys
 import urllib.request
 import warnings
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import disk_cache
 
@@ -513,8 +514,12 @@ def fetch_component_data(uuid: str) -> Dict[str, Any]:
 
 
 JLCPCB_SEARCH_API = "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
-# The search API silently returns an empty page for pageSize above 100.
+# The search API returns an empty page, with a total of 0, for any pageSize
+# above 100, so a larger request is split into pages of this size.
 JLCPCB_MAX_PAGE_SIZE = 100
+# How many results the UIs ask for in one search; their stock and type
+# filters then narrow these down.
+SEARCH_RESULT_LIMIT = 500
 
 
 def search_components(
@@ -524,14 +529,56 @@ def search_components(
 
     Args:
         keyword: Search term
-        page: Page number (1-based)
-        page_size: Results per page (capped at 100)
+        page: Page number (1-based), in pages of ``page_size`` results
+        page_size: Results per page. JLCPCB serves at most
+            :data:`JLCPCB_MAX_PAGE_SIZE` per request, so a larger page is
+            fetched in pieces: the first request alone, then, only if the
+            search has more matches, the rest in parallel.
         part_type: Filter by "base" or "expand" (None = all)
 
     Returns dict with 'total' and 'results' list. Each result has:
         lcsc, name, model, brand, package, category, stock, type, price, description
     """
-    page_size = min(page_size, JLCPCB_MAX_PAGE_SIZE)
+    if page_size <= JLCPCB_MAX_PAGE_SIZE:
+        total, results = _search_jlcpcb_page(keyword, page, page_size, part_type)
+        return {"total": total, "results": results}
+
+    offset = (page - 1) * page_size
+    first = offset // JLCPCB_MAX_PAGE_SIZE + 1
+    last = (offset + page_size - 1) // JLCPCB_MAX_PAGE_SIZE + 1
+    total, results = _search_jlcpcb_page(keyword, first, JLCPCB_MAX_PAGE_SIZE, part_type)
+    # Pages past the last match would come back empty; don't ask for them.
+    last = min(last, math.ceil(total / JLCPCB_MAX_PAGE_SIZE))
+    rest = range(first + 1, last + 1)
+    if rest:
+
+        def fetch(api_page: int) -> List[Dict[str, Any]]:
+            return _search_jlcpcb_page(keyword, api_page, JLCPCB_MAX_PAGE_SIZE, part_type)[1]
+
+        with ThreadPoolExecutor(max_workers=len(rest)) as pool:
+            for page_results in pool.map(fetch, rest):
+                results.extend(page_results)
+
+    # The ranking can shift between requests, repeating a part on two pages.
+    seen = set()
+    unique = []
+    for result in results:
+        code = result["lcsc"]
+        if code and code in seen:
+            continue
+        seen.add(code)
+        unique.append(result)
+    skip = offset % JLCPCB_MAX_PAGE_SIZE
+    return {"total": total, "results": unique[skip : skip + page_size]}
+
+
+def _search_jlcpcb_page(
+    keyword: str, page: int, page_size: int, part_type: Optional[str]
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Fetch one page (at most :data:`JLCPCB_MAX_PAGE_SIZE`) of a JLCPCB search.
+
+    Returns the search's total match count and this page's results.
+    """
     payload = {
         "keyword": keyword,
         "currentPage": page,
@@ -599,7 +646,7 @@ def search_components(
             }
         )
 
-    return {"total": total, "results": results}
+    return total, results
 
 
 def _price_breaks(prices: List[Dict[str, Any]]) -> List[tuple]:

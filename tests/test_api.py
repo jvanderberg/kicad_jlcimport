@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -764,6 +765,85 @@ class TestSearchComponents:
             req = m.call_args[0][0]
             payload = json.loads(req.data.decode())
             assert payload["pageSize"] == sent
+
+
+class _FakeJlcSearch:
+    """Stands in for the JLCPCB search API: ``total`` numbered parts, served
+    at most 100 a page; a larger pageSize gets an empty page, as on the live API."""
+
+    def __init__(self, total, fail_page=None, shift_page=None):
+        self.total = total
+        self.fail_page = fail_page
+        # Serve this page one part early, as if the ranking moved.
+        self.shift_page = shift_page
+        self.pages = []
+        self._lock = threading.Lock()
+
+    def __call__(self, req, timeout=30):
+        payload = json.loads(req.data.decode())
+        page, size = payload["currentPage"], payload["pageSize"]
+        with self._lock:
+            self.pages.append((page, size))
+        if page == self.fail_page:
+            raise APIError("boom")
+        if size > 100:
+            body = {"data": {"componentPageInfo": {"total": 0, "list": []}}}
+        else:
+            start = (page - 1) * size - (1 if page == self.shift_page else 0)
+            codes = range(start, min(start + size, self.total))
+            items = [{"componentCode": f"C{n + 1}"} for n in codes]
+            body = {"data": {"componentPageInfo": {"total": self.total, "list": items}}}
+        return _FakeResponse(json.dumps(body).encode())
+
+
+class TestSearchComponentsPaging:
+    def _search(self, fake, **kwargs):
+        with mock.patch.object(api, "_urlopen", side_effect=fake):
+            return api.search_components("10k", **kwargs)
+
+    def test_large_page_fetched_as_parallel_pages_of_100(self):
+        fake = _FakeJlcSearch(total=12428)
+        result = self._search(fake, page_size=500)
+        assert result["total"] == 12428
+        assert [r["lcsc"] for r in result["results"]] == [f"C{n}" for n in range(1, 501)]
+        assert sorted(fake.pages) == [(p, 100) for p in range(1, 6)]
+        assert fake.pages[0] == (1, 100)
+
+    @pytest.mark.parametrize("total, pages", [(0, 1), (1, 1), (100, 1), (101, 2), (250, 3)])
+    def test_stops_at_the_last_match(self, total, pages):
+        fake = _FakeJlcSearch(total=total)
+        result = self._search(fake, page_size=500)
+        assert len(result["results"]) == total
+        assert sorted(fake.pages) == [(p, 100) for p in range(1, pages + 1)]
+
+    def test_second_large_page_maps_to_later_api_pages(self):
+        fake = _FakeJlcSearch(total=12428)
+        result = self._search(fake, page=2, page_size=250)
+        assert [r["lcsc"] for r in result["results"]] == [f"C{n}" for n in range(251, 501)]
+        assert sorted(fake.pages) == [(p, 100) for p in (3, 4, 5)]
+
+    def test_part_repeated_across_pages_listed_once(self):
+        fake = _FakeJlcSearch(total=12428, shift_page=2)
+        codes = [r["lcsc"] for r in self._search(fake, page_size=300)["results"]]
+        assert len(codes) == len(set(codes))
+        assert codes[:100] == [f"C{n}" for n in range(1, 101)]
+
+    def test_part_type_sent_on_every_page(self):
+        fake = _FakeJlcSearch(total=300)
+        seen = []
+
+        def spy(req, timeout=30):
+            seen.append(json.loads(req.data.decode()).get("componentLibraryType"))
+            return fake(req, timeout)
+
+        with mock.patch.object(api, "_urlopen", side_effect=spy):
+            api.search_components("10k", page_size=300, part_type="base")
+        assert seen == ["base"] * 3
+
+    def test_failure_on_a_later_page_raises(self):
+        fake = _FakeJlcSearch(total=12428, fail_page=3)
+        with pytest.raises(APIError, match="boom"):
+            self._search(fake, page_size=500)
 
 
 # ===================================================================
